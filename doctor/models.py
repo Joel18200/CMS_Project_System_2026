@@ -122,10 +122,12 @@ class ClinicalNote(models.Model):
     )
     note = models.TextField()
     created_by = models.ForeignKey(
-        "auth.User",
-        on_delete=models.PROTECT,
-        related_name="clinical_notes_created",
-    )
+    "auth.User",
+    on_delete=models.PROTECT,
+    related_name="clinical_notes",
+    null=True,
+    blank=True,
+        )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

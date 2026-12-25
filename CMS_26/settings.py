@@ -39,12 +39,14 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     #Newly Added
     'rest_framework',
+    'corsheaders',
     'receptionist',
     'doctor',
     'pharmacist',
     'labtechnician',
     'core',
     'rest_framework.authtoken',
+    
 ]
 # Django REST Framework configuration
 REST_FRAMEWORK = {
@@ -56,7 +58,7 @@ REST_FRAMEWORK = {
     # Keep existing APIs accessible for now.
     # We will protect the relevant endpoints after login works.
     'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ],
 }
 
@@ -71,11 +73,16 @@ SIMPLE_JWT = {
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
+    "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+]
+
+CORS_ALLOWED_ORIGINS = [
+    "http://localhost:4200",
 ]
 
 ROOT_URLCONF = "CMS_26.urls"
@@ -106,7 +113,7 @@ DATABASES = {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "cms_26",
         "USER": "root",
-        "PASSWORD": "faith",
+        "PASSWORD": "root",
         "HOST": "127.0.0.1",
         "PORT": "3306",
     }

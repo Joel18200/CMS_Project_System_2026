@@ -12,13 +12,18 @@ from .views import (
     PatientDetailUpdateAPIView,
     PatientListCreateAPIView,
     QueueListAPIView,
+    AvailableAppointmentSlotsAPIView, 
     ReceptionistLoginView,
+    PendingLabOrdersAPIView,
+    LabBillListCreateAPIView,
+    LabBillDetailAPIView,
+    LabBillPaymentAPIView,
 )
 
 urlpatterns = [
     # UC-01 login (JWT) + refresh
-    path("receptionist/login/", ReceptionistLoginView.as_view(), name="receptionist-login"),
-    path("receptionist/token/refresh/", TokenRefreshView.as_view(), name="token-refresh"),
+    path("login/", ReceptionistLoginView.as_view(), name="receptionist-login"),
+    # path("receptionist/token/refresh/", TokenRefreshView.as_view(), name="token-refresh"),
 
     # UC-02 / UC-03 patients
     path("patients/", PatientListCreateAPIView.as_view(), name="patient-list-create"),
@@ -41,4 +46,12 @@ urlpatterns = [
 
     # UC-08 report
     path("reports/daily/", DailyReportAPIView.as_view(), name="daily-report"),
+    
+    path("available-slots/",AvailableAppointmentSlotsAPIView.as_view(),name="available-slots"),
+
+    # Laboratory billing
+    path("lab-orders/pending-payment/", PendingLabOrdersAPIView.as_view(), name="pending-lab-orders"),
+    path("lab-bills/", LabBillListCreateAPIView.as_view(), name="lab-bill-list-create"),
+    path("lab-bills/<int:bill_id>/", LabBillDetailAPIView.as_view(), name="lab-bill-detail"),
+    path("lab-bills/<int:bill_id>/payment/", LabBillPaymentAPIView.as_view(), name="lab-bill-payment"),
 ]

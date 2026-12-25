@@ -232,7 +232,101 @@ class ConsultationPayment(models.Model):
         "auth.User",
         on_delete=models.PROTECT,
         related_name="consultation_payments_received",
+        null=True,
+        blank=True,
     )
 
     def __str__(self):
         return f"Appointment {self.appointment_id} - {self.payment_status}"
+
+
+# ---------------------------------------------------------------------------
+# Laboratory billing. Kept separate from ConsultationPayment.
+class LabBill(models.Model):
+
+    class Status(models.TextChoices):
+        UNPAID = "UNPAID", "Unpaid"
+        PAID = "PAID", "Paid"
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    consultation = models.ForeignKey(
+        "doctor.Consultation",
+        on_delete=models.PROTECT,
+        related_name="lab_bills",
+    )
+    total_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(
+        max_length=10,
+        choices=Status.choices,
+        default=Status.UNPAID,
+    )
+    created_by = models.ForeignKey(
+        "auth.User",
+        on_delete=models.PROTECT,
+        related_name="lab_bills_created",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Lab Bill {self.pk} - {self.status}"
+
+
+class LabBillItem(models.Model):
+    bill = models.ForeignKey(
+        LabBill,
+        on_delete=models.PROTECT,
+        related_name="items",
+    )
+    lab_order = models.OneToOneField(
+        "labtechnician.LabOrder",
+        on_delete=models.PROTECT,
+        related_name="billing_item",
+    )
+    # Snapshot the test price when the bill is created.
+    unit_price = models.DecimalField(max_digits=10, decimal_places=2)
+
+    def __str__(self):
+        return f"Bill {self.bill_id} - Lab Order {self.lab_order_id}"
+
+
+class LabPayment(models.Model):
+
+    class PaymentMethod(models.TextChoices):
+        CASH = "CASH", "Cash"
+        CARD = "CARD", "Card"
+        UPI = "UPI", "UPI"
+        ONLINE = "ONLINE", "Online"
+
+    class PaymentStatus(models.TextChoices):
+        PENDING = "PENDING", "Pending"
+        SUCCESSFUL = "SUCCESSFUL", "Successful"
+        FAILED = "FAILED", "Failed"
+        REFUNDED = "REFUNDED", "Refunded"
+
+    lab_bill = models.OneToOneField(
+        LabBill,
+        on_delete=models.PROTECT,
+        related_name="payment",
+    )
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    payment_method = models.CharField(max_length=10, choices=PaymentMethod.choices)
+    payment_status = models.CharField(
+        max_length=10,
+        choices=PaymentStatus.choices,
+        default=PaymentStatus.PENDING,
+    )
+    transaction_reference = models.CharField(max_length=100, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    received_by = models.ForeignKey(
+        "auth.User",
+        on_delete=models.PROTECT,
+        related_name="lab_payments_received",
+        null=True,
+        blank=True,
+    )
+
+    def __str__(self):
+        return f"Lab Bill {self.lab_bill_id} - {self.payment_status}"

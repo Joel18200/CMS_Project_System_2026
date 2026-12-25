@@ -49,6 +49,52 @@ class StockMovementSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
+class StockReceiptSerializer(serializers.Serializer):
+    medicine_id = serializers.IntegerField()
+    supplier_id = serializers.IntegerField()
+    batch_number = serializers.CharField(max_length=100)
+    expiry_date = serializers.DateField()
+    quantity = serializers.IntegerField(min_value=1)
+    purchase_price_per_unit = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+    )
+    selling_price_per_unit = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+    )
+    mrp_per_unit = serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+    )
+
+    def validate_medicine_id(self, value):
+        if not Medicine.objects.filter(id=value, is_active=True).exists():
+            raise serializers.ValidationError(
+                "Medicine does not exist or is inactive."
+            )
+        return value
+
+    def validate_supplier_id(self, value):
+        if not Supplier.objects.filter(id=value).exists():
+            raise serializers.ValidationError(
+                "Supplier does not exist."
+            )
+        return value
+
+    def validate(self, attrs):
+        if attrs["selling_price_per_unit"] > attrs["mrp_per_unit"]:
+            raise serializers.ValidationError({
+                "selling_price_per_unit":
+                    "Selling price cannot exceed MRP."
+            })
+
+        return attrs
+
+
 class MedicinePaymentSerializer(serializers.ModelSerializer):
     class Meta:
         model = MedicinePayment

@@ -18,6 +18,11 @@ from .views import (
     PrescriptionItemDetailView,
     SurgeryAdviceListCreateView,
     SurgeryAdviceDetailView,
+    DoctorLabOrderListCreateView,
+    DoctorLabOrderDetailView,
+    DoctorLabResultListView,
+    DoctorLabResultReviewView,
+    CompleteConsultationView,
 )
 
 urlpatterns = [
@@ -47,7 +52,13 @@ urlpatterns = [
         "prescription-items/<int:pk>/",
         PrescriptionItemDetailView.as_view(),
     ),
-
     path("surgery-advice/", SurgeryAdviceListCreateView.as_view()),
     path("surgery-advice/<int:pk>/", SurgeryAdviceDetailView.as_view()),
+    # Lab Integration
+    path("lab-orders/", DoctorLabOrderListCreateView.as_view()),
+    path("lab-orders/<int:pk>/", DoctorLabOrderDetailView.as_view()),
+    path("lab-results/", DoctorLabResultListView.as_view()),
+    path("lab-results/<int:lab_order_id>/review/",DoctorLabResultReviewView.as_view()),
+    path("consultations/<int:consultation_id>/complete/",CompleteConsultationView.as_view(),name="complete-consultation",
+),
 ]

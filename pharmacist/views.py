@@ -5,22 +5,23 @@ from django.shortcuts import get_object_or_404
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-
 from receptionist.models import Patient
 from doctor.models import Prescription, PrescriptionItem
 from .serializers import PatientPrescriptionSerializer
 from rest_framework import viewsets
-
 from django.db import transaction
 from django.db.models import Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
-
-from django.contrib.auth import get_user_model
+from rest_framework import generics
+from doctor.models import Prescription
+from .serializers import PatientPrescriptionSerializer
 from rest_framework.exceptions import ValidationError
-
+from django.db.models import Q
 import uuid
 from decimal import Decimal
+from rest_framework_simplejwt.views import TokenObtainPairView
+from .auth import IsPharmacist, PharmacistTokenObtainPairSerializer
 
 from .models import (
     PharmacistProfile,
@@ -43,73 +44,186 @@ from .serializers import (
     StockMovementSerializer,
     MedicinePaymentSerializer,
     MedicineBillDetailSerializer,
+    StockReceiptSerializer,
 )
 
 
+class PharmacistLoginView(TokenObtainPairView):
+    serializer_class = PharmacistTokenObtainPairSerializer
+
+
 class PharmacistProfileViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = PharmacistProfile.objects.all()
     serializer_class = PharmacistProfileSerializer
 
 
 class MedicineCategoryViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = MedicineCategory.objects.all()
     serializer_class = MedicineCategorySerializer
 
 
 class MedicineViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = Medicine.objects.all()
     serializer_class = MedicineSerializer
 
 
 class SupplierViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = Supplier.objects.all()
     serializer_class = SupplierSerializer
 
 
 class InventoryBatchViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = InventoryBatch.objects.all()
     serializer_class = InventoryBatchSerializer
 
 
 class StockMovementViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = StockMovement.objects.all()
     serializer_class = StockMovementSerializer
 
+class StockReceiptView(APIView):
+    permission_classes = [IsPharmacist]
+
+    def post(self, request):
+        serializer = StockReceiptSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        data = serializer.validated_data
+
+        # The JWT-authenticated pharmacist is recorded as the actor.
+        performed_by = request.user
+
+        with transaction.atomic():
+
+            medicine = Medicine.objects.get(
+                pk=data["medicine_id"]
+            )
+            supplier = Supplier.objects.get(
+                pk=data["supplier_id"]
+            )
+
+            batch = InventoryBatch.objects.select_for_update().filter(
+                medicine=medicine,
+                batch_number=data["batch_number"],
+            ).first()
+
+            if batch:
+                # Do not silently change existing batch details.
+                if (
+                    batch.supplier_id != supplier.id
+                    or batch.expiry_date != data["expiry_date"]
+                    or batch.purchase_price_per_unit != data["purchase_price_per_unit"]
+                    or batch.selling_price_per_unit != data["selling_price_per_unit"]
+                    or batch.mrp_per_unit != data["mrp_per_unit"]
+                ):
+                    return Response(
+                        {
+                            "error": (
+                                "This batch already exists, but its supplier, "
+                                "expiry date or prices do not match."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                message = "Stock added to existing batch."
+
+            else:
+                batch = InventoryBatch.objects.create(
+                    medicine=medicine,
+                    supplier=supplier,
+                    batch_number=data["batch_number"],
+                    expiry_date=data["expiry_date"],
+                    purchase_price_per_unit=data["purchase_price_per_unit"],
+                    selling_price_per_unit=data["selling_price_per_unit"],
+                    mrp_per_unit=data["mrp_per_unit"],
+                )
+
+                message = "New inventory batch created."
+
+            movement = StockMovement.objects.create(
+                inventory_batch=batch,
+                movement_type=StockMovement.MovementType.STOCK_RECEIVED,
+                quantity_change=data["quantity"],
+                performed_by=performed_by,
+            )
+
+        return Response(
+            {
+                "message": message,
+                "medicine": medicine.name,
+                "supplier": supplier.name,
+                "batch_number": batch.batch_number,
+                "quantity_received": movement.quantity_change,
+                "current_stock": batch.available_quantity,
+                "movement_id": movement.id,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 class MedicinePaymentViewSet(viewsets.ModelViewSet):
+    permission_classes = [IsPharmacist]
     queryset = MedicinePayment.objects.all()
     serializer_class = MedicinePaymentSerializer
 
 
-class PatientPrescriptionView(APIView):
+class PatientPrescriptionView(generics.ListAPIView):
+    permission_classes = [IsPharmacist]
+    serializer_class = PatientPrescriptionSerializer
 
-    def get(self, request):
-        patient_number = request.query_params.get("patient_number")
+    def get_queryset(self):
+        queryset = Prescription.objects.filter(
+            consultation__status="COMPLETED"
+        ).select_related(
+            "consultation",
+            "consultation__appointment",
+            "consultation__appointment__patient",
+        ).prefetch_related(
+            "items",
+            "items__medicine",
+        ).order_by("-prescribed_at")
 
-        if not patient_number:
-            return Response(
-                {"error": "Please provide a patient number."},
-                status=status.HTTP_400_BAD_REQUEST,
+        params = self.request.query_params
+
+        patient_number = params.get("patient_number")
+        patient_name = params.get("patient_name")
+        phone_number = params.get("phone_number")
+        prescription_id = params.get("prescription_id")
+        consultation_id = params.get("consultation_id")
+
+        if patient_number:
+            queryset = queryset.filter(
+                consultation__appointment__patient__patient_number__icontains=patient_number
             )
 
-        patient = get_object_or_404(
-            Patient,
-            patient_number=patient_number,
-        )
+        if patient_name:
+            queryset = queryset.filter(
+                Q(consultation__appointment__patient__first_name__icontains=patient_name)
+                | Q(consultation__appointment__patient__last_name__icontains=patient_name)
+            )
 
-        prescriptions = Prescription.objects.filter(
-            consultation__appointment__patient=patient
-        ).prefetch_related("items__medicine").order_by("-prescribed_at")
+        if phone_number:
+            queryset = queryset.filter(
+                consultation__appointment__patient__phone_number__icontains=phone_number
+            )
 
-        serializer = PatientPrescriptionSerializer(
-            prescriptions,
-            many=True,
-        )
+        if prescription_id:
+            queryset = queryset.filter(id=prescription_id)
 
-        return Response(serializer.data)
+        if consultation_id:
+            queryset = queryset.filter(consultation_id=consultation_id)
+
+        return queryset
 
 
 class DispensePrescriptionView(APIView):
+    permission_classes = [IsPharmacist]
 
     def post(self, request):
         prescription_id = request.data.get("prescription_id")
@@ -120,26 +234,8 @@ class DispensePrescriptionView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Temporary until team authentication is integrated.
-        performed_by_id = request.data.get("performed_by_id")
-
-        if not performed_by_id:
-            return Response(
-                {"error": "Please provide performed_by_id for testing."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        User = get_user_model()
-        performed_by = User.objects.filter(
-            pk=performed_by_id,
-            is_active=True,
-        ).first()
-
-        if not performed_by:
-            return Response(
-                {"error": "The specified active user does not exist."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        # The JWT-authenticated pharmacist is recorded as the actor.
+        performed_by = request.user
 
         with transaction.atomic():
 
@@ -380,6 +476,7 @@ class DispensePrescriptionView(APIView):
 
 
 class MedicineBillDetailView(APIView):
+    permission_classes = [IsPharmacist]
     def get(self, request, bill_id):
         bill = get_object_or_404(
             MedicineBill.objects.select_related(

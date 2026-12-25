@@ -1,6 +1,6 @@
 
 from rest_framework import serializers
-
+from labtechnician.models import LabOrder, LabResult
 from receptionist.models import Appointment
 from .models import (
     DoctorProfile,
@@ -14,6 +14,7 @@ from .models import (
 
 
 # 1. Doctor's daily appointment list
+
 class DoctorDailyAppointmentSerializer(serializers.ModelSerializer):
     patient_number = serializers.CharField(
         source="patient.patient_number",
@@ -37,6 +38,10 @@ class DoctorDailyAppointmentSerializer(serializers.ModelSerializer):
         read_only=True,
     )
 
+    token = serializers.SerializerMethodField()
+    token_number = serializers.SerializerMethodField()
+    token_status = serializers.SerializerMethodField()
+
     class Meta:
         model = Appointment
         fields = [
@@ -50,11 +55,32 @@ class DoctorDailyAppointmentSerializer(serializers.ModelSerializer):
             "status_display",
             "booking_type",
             "booking_type_display",
+            "token",
+            "token_number",
+            "token_status",
         ]
         read_only_fields = fields
 
     def get_patient_name(self, obj):
         return f"{obj.patient.first_name} {obj.patient.last_name}".strip()
+
+    def get_token(self, obj):
+        try:
+            return obj.queue_token.display_token
+        except Appointment.queue_token.RelatedObjectDoesNotExist:
+            return None
+
+    def get_token_number(self, obj):
+        try:
+            return obj.queue_token.token_number
+        except Appointment.queue_token.RelatedObjectDoesNotExist:
+            return None
+
+    def get_token_status(self, obj):
+        try:
+            return obj.queue_token.status
+        except Appointment.queue_token.RelatedObjectDoesNotExist:
+            return None
 
 
 # 2. Doctor profile
@@ -88,10 +114,43 @@ class DoctorScheduleSerializer(serializers.ModelSerializer):
 
 # 4. Consultation
 class ConsultationSerializer(serializers.ModelSerializer):
+    appointment_id = serializers.IntegerField(
+        source="appointment.id",
+        read_only=True,
+    )
+
     class Meta:
         model = Consultation
-        fields = "__all__"
-        read_only_fields = ("id", "started_at")
+        fields = [
+            "id",
+            "appointment",
+            "appointment_id",
+            "diagnosis",
+            "started_at",
+            "completed_at",
+            "status",
+        ]
+
+        read_only_fields = [
+            "id",
+            "appointment_id",
+            "started_at",
+            "completed_at",
+        ]
+
+    def validate(self, attrs):
+        if self.instance:
+            if self.instance.status == Consultation.Status.COMPLETED:
+                raise serializers.ValidationError(
+                    "A completed consultation cannot be modified."
+                )
+
+            if "appointment" in attrs:
+                raise serializers.ValidationError({
+                    "appointment": "The appointment cannot be changed after consultation creation."
+                })
+
+        return attrs
 
 
 # 5. Clinical notes
@@ -203,3 +262,87 @@ class SurgeryAdviceSerializer(serializers.ModelSerializer):
             "suggested_date",
         ]
         read_only_fields = ("id",)
+
+class DoctorLabResultSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LabResult
+        fields = [
+            "id",
+            "result_value",
+            "units",
+            "reference_range",
+            "technician_notes",
+            "result_status",
+            "recorded_at",
+            "released_at",
+            "doctor_review_status",
+            "reviewed_at",
+        ]
+        read_only_fields = fields
+
+
+# 10. Doctor Lab Order Serializer
+
+class DoctorLabOrderSerializer(serializers.ModelSerializer):
+    lab_test_name = serializers.CharField(
+        source="lab_test.name",
+        read_only=True,
+    )
+
+    result = serializers.SerializerMethodField()
+
+    class Meta:
+        model = LabOrder
+        fields = [
+            "id",
+            "consultation",
+            "lab_test",
+            "lab_test_name",
+            "status",
+            "ordered_at",
+            "result",
+        ]
+        read_only_fields = fields
+
+    def get_result(self, obj):
+        try:
+            result = obj.result
+        except LabResult.DoesNotExist:
+            return None
+
+        # Only released results are visible to doctors.
+        if result.result_status != LabResult.ResultStatus.RELEASED:
+            return None
+
+        return DoctorLabResultSerializer(result).data
+
+
+# 11. Doctor Lab Order Creation Serializer
+
+class DoctorLabOrderCreateSerializer(serializers.ModelSerializer):
+
+    class Meta:
+        model = LabOrder
+        fields = [
+            "id",
+            "consultation",
+            "lab_test",
+        ]
+        read_only_fields = ["id"]
+
+    def validate(self, attrs):
+        consultation = attrs["consultation"]
+
+        if consultation.status != Consultation.Status.IN_PROGRESS:
+            raise serializers.ValidationError({
+                "consultation": (
+                    "Lab tests can only be ordered during an active consultation."
+                )
+            })
+
+        if not attrs["lab_test"].is_active:
+            raise serializers.ValidationError({
+                "lab_test": "This lab test is currently inactive."
+            })
+
+        return attrs

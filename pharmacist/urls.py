@@ -1,7 +1,5 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from .views import DispensePrescriptionView
-
 from .views import (
     PharmacistProfileViewSet,
     MedicineCategoryViewSet,
@@ -12,7 +10,9 @@ from .views import (
     MedicinePaymentViewSet,
     PatientPrescriptionView,
     DispensePrescriptionView,
-    MedicineBillDetailView
+    MedicineBillDetailView,
+    StockReceiptView,
+    PharmacistLoginView
 )
 
 router = DefaultRouter()
@@ -60,7 +60,7 @@ urlpatterns = [
         PatientPrescriptionView.as_view(),
         name="patient-prescriptions",
     ),
-
+    path("login/", PharmacistLoginView.as_view(), name="pharmacist-login"),
     path(
     "dispense/",
     DispensePrescriptionView.as_view(),
@@ -72,4 +72,9 @@ urlpatterns = [
     MedicineBillDetailView.as_view(),
     name="medicine-bill-detail",
     ),
+    path(
+    "stock-receipts/",
+    StockReceiptView.as_view(),
+    name="stock-receipt",
+),
 ]

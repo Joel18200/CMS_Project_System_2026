@@ -409,3 +409,60 @@ class ConsultationPaymentSerializer(serializers.ModelSerializer):
             })
         attrs["transaction_reference"] = reference
         return attrs
+
+
+# ---------------------------------------------------------------------------
+# Laboratory billing serializers
+from .models import LabBill, LabBillItem, LabPayment
+
+
+class LabBillItemSerializer(serializers.ModelSerializer):
+    lab_test_name = serializers.CharField(source="lab_order.lab_test.name", read_only=True)
+    lab_order_status = serializers.CharField(source="lab_order.status", read_only=True)
+
+    class Meta:
+        model = LabBillItem
+        fields = ["id", "lab_order", "lab_test_name", "lab_order_status", "unit_price"]
+        read_only_fields = fields
+
+
+class LabBillSerializer(serializers.ModelSerializer):
+    items = LabBillItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = LabBill
+        fields = [
+            "id", "consultation", "total_amount", "status",
+            "created_by", "created_at", "items",
+        ]
+        read_only_fields = fields
+
+
+class LabPaymentSerializer(serializers.ModelSerializer):
+    payment_status = serializers.ChoiceField(
+        choices=[
+            LabPayment.PaymentStatus.SUCCESSFUL,
+            LabPayment.PaymentStatus.FAILED,
+        ],
+        default=LabPayment.PaymentStatus.SUCCESSFUL,
+    )
+
+    class Meta:
+        model = LabPayment
+        fields = [
+            "id", "lab_bill", "amount", "payment_method", "payment_status",
+            "transaction_reference", "paid_at", "received_by",
+        ]
+        read_only_fields = ["id", "lab_bill", "amount", "paid_at", "received_by"]
+
+    def validate(self, attrs):
+        method = attrs.get("payment_method")
+        reference = attrs.get("transaction_reference", "").strip()
+
+        if method == LabPayment.PaymentMethod.ONLINE and not reference:
+            raise serializers.ValidationError({
+                "transaction_reference": "Required for online payments."
+            })
+
+        attrs["transaction_reference"] = reference
+        return attrs

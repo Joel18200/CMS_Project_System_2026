@@ -1,19 +1,18 @@
 from datetime import date
 from decimal import Decimal
-
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Max, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import IsAuthenticated,AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
-
 from doctor.models import DoctorProfile
-
+from labtechnician.models import LabOrder
+from .slot_utils import get_available_slots
 from .auth import IsReceptionist
 from .models import (
     Appointment,
@@ -21,6 +20,9 @@ from .models import (
     DailyDoctorQueue,
     Patient,
     QueueToken,
+    LabBill,
+    LabBillItem,
+    LabPayment,
 )
 from .serializers import (
     AppointmentBookingSerializer,
@@ -31,6 +33,8 @@ from .serializers import (
     PatientSerializer,
     QueueTokenSerializer,
     ReceptionistTokenObtainPairSerializer,
+    LabBillSerializer,
+    LabPaymentSerializer,
 )
 
 # Statuses from which a patient may be checked in. PAYMENT_PENDING is allowed so
@@ -100,7 +104,7 @@ class PatientDetailUpdateAPIView(generics.RetrieveUpdateAPIView):
 # ------------------------------------------------------------ UC-04 Doctors
 class BookingDoctorDropdownAPIView(generics.ListAPIView):
     serializer_class = BookingDoctorSerializer
-    permission_classes = [IsAuthenticated, IsReceptionist]
+    permission_classes = [AllowAny]
 
     def get_queryset(self):
         today = timezone.localdate()
@@ -111,6 +115,49 @@ class BookingDoctorDropdownAPIView(generics.ListAPIView):
             .distinct()
             .order_by("user__first_name", "user__last_name")
         )
+
+
+class AvailableAppointmentSlotsAPIView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        doctor_id = request.query_params.get("doctor")
+        date_value = request.query_params.get("date")
+
+        if not doctor_id or not date_value:
+            raise ValidationError({
+                "detail": "Both doctor and date are required."
+            })
+
+        if not doctor_id.isdigit():
+            raise ValidationError({
+                "doctor": "Must be a numeric ID."
+            })
+
+        appointment_date = parse_date_param(date_value, "date")
+
+        doctor = get_object_or_404(
+            DoctorProfile,
+            pk=int(doctor_id)
+        )
+
+        available_slots = get_available_slots(
+            doctor=doctor,
+            appointment_date=appointment_date,
+        )
+
+        return Response({
+            "doctor": doctor.id,
+            "doctor_name": (
+                doctor.user.get_full_name() or doctor.user.username
+            ),
+            "date": appointment_date.isoformat(),
+            "duration_minutes": doctor.consultation_duration_minutes,
+            "available_slots": [
+                slot.strftime("%H:%M")
+                for slot in available_slots
+            ],
+        })
 
 
 # --------------------------------------------- UC-04 Book / list appointments
@@ -331,7 +378,9 @@ class AppointmentPaymentAPIView(APIView):
                 payment_status=data["payment_status"],
                 transaction_reference=data["transaction_reference"],
                 paid_at=timezone.now() if is_success else None,
-                received_by=request.user,
+                received_by=(
+                    request.user if request.user.is_authenticated else None
+                    ),
             )
             if payment:  # a previous FAILED/PENDING attempt is retried in place
                 for k, v in fields.items():
@@ -410,3 +459,213 @@ class DailyReportAPIView(APIView):
             },
             "doctors": list(doctors.values()),
         })
+
+# ------------------------------------------------------- Laboratory billing
+class PendingLabOrdersAPIView(APIView):
+    """List ordered lab tests that have not yet been added to a lab bill."""
+    permission_classes = [IsReceptionist]
+
+    def get(self, request):
+        orders = (
+            LabOrder.objects
+            .filter(status=LabOrder.Status.ORDERED, billing_item__isnull=True)
+            .select_related(
+                "consultation",
+                "consultation__appointment",
+                "consultation__appointment__patient",
+                "consultation__appointment__doctor__user",
+                "lab_test",
+            )
+            .order_by("ordered_at", "id")
+        )
+
+        data = []
+        for order in orders:
+            appointment = order.consultation.appointment
+            patient = appointment.patient
+            doctor = appointment.doctor
+            data.append({
+                "order_id": order.id,
+                "consultation_id": order.consultation_id,
+                "patient_number": patient.patient_number,
+                "patient_name": f"{patient.first_name} {patient.last_name}".strip(),
+                "doctor_name": doctor.user.get_full_name() or doctor.user.username,
+                "lab_test_id": order.lab_test_id,
+                "test_name": order.lab_test.name,
+                "price": str(order.lab_test.price),
+                "status": order.status,
+                "ordered_at": order.ordered_at,
+            })
+
+        return Response({"total_orders": len(data), "orders": data})
+
+
+class LabBillListCreateAPIView(APIView):
+    """
+    GET: list laboratory bills.
+    POST: create an unpaid bill from {"lab_order_ids": [3, 4]}.
+    All selected orders must belong to the same consultation.
+    """
+    permission_classes = [IsReceptionist]
+
+    def get(self, request):
+        bills = (
+            LabBill.objects
+            .select_related("consultation", "created_by")
+            .prefetch_related("items__lab_order__lab_test")
+            .order_by("-created_at")
+        )
+        return Response(LabBillSerializer(bills, many=True).data)
+
+    def post(self, request):
+        order_ids = request.data.get("lab_order_ids")
+
+        if not isinstance(order_ids, list) or not order_ids:
+            raise ValidationError({
+                "lab_order_ids": "Provide a non-empty list of lab order IDs."
+            })
+
+        if len(order_ids) != len(set(order_ids)):
+            raise ValidationError({
+                "lab_order_ids": "Duplicate lab order IDs are not allowed."
+            })
+
+        with transaction.atomic():
+            orders = list(
+                LabOrder.objects
+                .select_for_update()
+                .select_related("lab_test")
+                .filter(id__in=order_ids)
+                .order_by("id")
+            )
+
+            if len(orders) != len(order_ids):
+                raise ValidationError({
+                    "lab_order_ids": "One or more lab order IDs do not exist."
+                })
+
+            if len({order.consultation_id for order in orders}) != 1:
+                raise ValidationError({
+                    "lab_order_ids": "All lab orders in one bill must belong to the same consultation."
+                })
+
+            if any(order.status != LabOrder.Status.ORDERED for order in orders):
+                raise ValidationError({
+                    "lab_order_ids": "Only ordered lab tests can be billed before testing starts."
+                })
+
+            if LabBillItem.objects.filter(lab_order_id__in=order_ids).exists():
+                raise ValidationError({
+                    "lab_order_ids": "One or more lab orders have already been billed."
+                })
+
+            total = sum((order.lab_test.price for order in orders), Decimal("0.00"))
+            bill = LabBill.objects.create(
+                consultation_id=orders[0].consultation_id,
+                total_amount=total,
+                status=LabBill.Status.UNPAID,
+                created_by=request.user,
+            )
+            LabBillItem.objects.bulk_create([
+                LabBillItem(
+                    bill=bill,
+                    lab_order=order,
+                    unit_price=order.lab_test.price,
+                )
+                for order in orders
+            ])
+
+        bill = (
+            LabBill.objects
+            .select_related("consultation", "created_by")
+            .prefetch_related("items__lab_order__lab_test")
+            .get(pk=bill.pk)
+        )
+        return Response(LabBillSerializer(bill).data, status=status.HTTP_201_CREATED)
+
+
+class LabBillDetailAPIView(APIView):
+    permission_classes = [IsReceptionist]
+
+    def get(self, request, bill_id):
+        bill = get_object_or_404(
+            LabBill.objects
+            .select_related("consultation", "created_by")
+            .prefetch_related("items__lab_order__lab_test"),
+            pk=bill_id,
+        )
+        return Response(LabBillSerializer(bill).data)
+
+
+class LabBillPaymentAPIView(APIView):
+    """
+    GET: retrieve a bill's payment.
+    POST body:
+    {
+        "payment_method": "CASH|CARD|UPI|ONLINE",
+        "payment_status": "SUCCESSFUL|FAILED",
+        "transaction_reference": "required for ONLINE"
+    }
+    """
+    permission_classes = [IsReceptionist]
+
+    def get(self, request, bill_id):
+        bill = get_object_or_404(LabBill, pk=bill_id)
+        try:
+            payment = bill.payment
+        except LabPayment.DoesNotExist:
+            return Response(
+                {"detail": "No payment recorded for this lab bill."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(LabPaymentSerializer(payment).data)
+
+    def post(self, request, bill_id):
+        serializer = LabPaymentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        with transaction.atomic():
+            bill = get_object_or_404(
+                LabBill.objects.select_for_update(),
+                pk=bill_id,
+            )
+
+            if bill.status == LabBill.Status.CANCELLED:
+                raise ValidationError({"status": "Cancelled lab bills cannot be paid."})
+
+            try:
+                payment = LabPayment.objects.select_for_update().get(lab_bill=bill)
+            except LabPayment.DoesNotExist:
+                payment = None
+
+            if payment and payment.payment_status == LabPayment.PaymentStatus.SUCCESSFUL:
+                return Response(
+                    {"detail": "A successful payment already exists for this lab bill."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            is_success = data["payment_status"] == LabPayment.PaymentStatus.SUCCESSFUL
+            fields = {
+                "amount": bill.total_amount,
+                "payment_method": data["payment_method"],
+                "payment_status": data["payment_status"],
+                "transaction_reference": data.get("transaction_reference", ""),
+                "paid_at": timezone.now() if is_success else None,
+                "received_by": request.user,
+            }
+
+            if payment:
+                for field, value in fields.items():
+                    setattr(payment, field, value)
+                payment.save()
+            else:
+                payment = LabPayment.objects.create(lab_bill=bill, **fields)
+
+            bill.status = LabBill.Status.PAID if is_success else LabBill.Status.UNPAID
+            bill.save(update_fields=["status"])
+
+        return Response(
+            LabPaymentSerializer(payment).data,
+            status=status.HTTP_201_CREATED,
+        )

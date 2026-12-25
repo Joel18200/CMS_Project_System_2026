@@ -1,13 +1,18 @@
-
 from datetime import date
 
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
-from rest_framework import generics
+from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError, PermissionDenied
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from receptionist.models import Appointment
+from labtechnician.models import LabOrder, LabResult
+
+from .auth import IsDoctor
 from .models import (
     DoctorProfile,
     DoctorSchedule,
@@ -26,16 +31,46 @@ from .serializers import (
     PrescriptionSerializer,
     PrescriptionItemSerializer,
     SurgeryAdviceSerializer,
+    DoctorLabOrderSerializer,
+    DoctorLabOrderCreateSerializer,
+    DoctorLabResultSerializer,
 )
 
 
-# 1. Appointments: list all or filter by date/doctor
+def get_request_doctor(request):
+    """
+    Return the DoctorProfile belonging to the authenticated doctor.
+    IsDoctor protects these views; this helper keeps ownership filtering
+    consistent across list, detail, and create operations.
+    """
+    try:
+        return request.user.doctor_profile
+    except (DoctorProfile.DoesNotExist, AttributeError):
+        raise PermissionDenied("Doctor profile not found.")
+
+
+def ensure_consultation_belongs_to_doctor(consultation, doctor):
+    if consultation.appointment.doctor_id != doctor.id:
+        raise PermissionDenied(
+            "You cannot access or modify another doctor's consultation."
+        )
+
+
+def ensure_appointment_belongs_to_doctor(appointment, doctor):
+    if appointment.doctor_id != doctor.id:
+        raise PermissionDenied(
+            "You cannot access or modify another doctor's appointment."
+        )
+
+
+# 1. Appointments: only the logged-in doctor's checked-in appointments
+
 class DoctorDailyAppointmentsView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorDailyAppointmentSerializer
 
     def get_queryset(self):
         selected_date = self.request.query_params.get("date")
-        doctor_id = self.request.query_params.get("doctor_id")
 
         if selected_date:
             try:
@@ -47,123 +82,188 @@ class DoctorDailyAppointmentsView(generics.ListAPIView):
         else:
             selected_date = timezone.localdate()
 
-        queryset = Appointment.objects.filter(
-            appointment_date=selected_date
-        )
+        doctor = get_request_doctor(self.request)
 
-        if doctor_id:
-            queryset = queryset.filter(doctor_id=doctor_id)
-
-        return queryset.select_related(
-            "patient", "doctor"
+        # Ignore any doctor_id supplied by the client.
+        return Appointment.objects.filter(
+            doctor=doctor,
+            appointment_date=selected_date,
+            status=Appointment.Status.CHECKED_IN,
+        ).select_related(
+            "patient",
+            "doctor",
+            "queue_token",
         ).order_by("appointment_time")
 
 
 class DoctorAppointmentDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorDailyAppointmentSerializer
-    queryset = Appointment.objects.select_related("patient", "doctor")
     lookup_url_kwarg = "appointment_id"
 
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return Appointment.objects.filter(
+            doctor=doctor
+        ).select_related("patient", "doctor", "queue_token")
 
-# 2. Doctor profiles: list or retrieve
+
+# 2. Doctor profiles: expose only the logged-in doctor's own profile
+
 class DoctorProfileListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorProfileSerializer
-    queryset = DoctorProfile.objects.select_related("user").all()
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return DoctorProfile.objects.filter(
+            pk=doctor.pk
+        ).select_related("user")
 
 
 class DoctorProfileDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorProfileSerializer
-    queryset = DoctorProfile.objects.select_related("user")
     lookup_url_kwarg = "doctor_id"
 
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return DoctorProfile.objects.filter(
+            pk=doctor.pk
+        ).select_related("user")
 
-# 3. Schedules: list or retrieve
+
+# 3. Schedules: only the logged-in doctor's schedules
+
 class DoctorScheduleListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorScheduleSerializer
 
     def get_queryset(self):
-        queryset = DoctorSchedule.objects.all()
-        doctor_id = self.request.query_params.get("doctor_id")
-
-        if doctor_id:
-            queryset = queryset.filter(doctor_id=doctor_id)
-
-        return queryset.order_by("day_of_week", "start_time")
+        doctor = get_request_doctor(self.request)
+        return DoctorSchedule.objects.filter(
+            doctor=doctor
+        ).order_by("day_of_week", "start_time")
 
 
 class DoctorScheduleDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = DoctorScheduleSerializer
-    queryset = DoctorSchedule.objects.all()
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return DoctorSchedule.objects.filter(doctor=doctor)
 
 
-# 4. Consultations: list/create or retrieve/update
+# 4. Consultations: list/create or retrieve/update, scoped to assigned doctor
+
 class ConsultationListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = ConsultationSerializer
 
     def get_queryset(self):
-        queryset = Consultation.objects.select_related(
-            "appointment", "appointment__patient", "appointment__doctor"
-        )
-        doctor_id = self.request.query_params.get("doctor_id")
-
-        if doctor_id:
-            queryset = queryset.filter(appointment__doctor_id=doctor_id)
-
-        return queryset
+        doctor = get_request_doctor(self.request)
+        return Consultation.objects.filter(
+            appointment__doctor=doctor
+        ).select_related(
+            "appointment",
+            "appointment__patient",
+            "appointment__doctor",
+        ).order_by("-started_at")
 
     def perform_create(self, serializer):
         appointment = serializer.validated_data["appointment"]
+        doctor = get_request_doctor(self.request)
+
+        ensure_appointment_belongs_to_doctor(appointment, doctor)
 
         if Consultation.objects.filter(appointment=appointment).exists():
             raise ValidationError({
                 "appointment": "A consultation already exists for this appointment."
             })
 
-        if appointment.status in (
-            Appointment.Status.CANCELLED,
-            Appointment.Status.NO_SHOW,
-            Appointment.Status.COMPLETED,
-        ):
+        if appointment.status != Appointment.Status.CHECKED_IN:
             raise ValidationError({
-                "appointment": "This appointment cannot start a consultation."
+                "appointment": "Only checked-in appointments can start a consultation."
             })
+
+        with transaction.atomic():
+            serializer.save(status=Consultation.Status.IN_PROGRESS)
+
+            appointment.status = Appointment.Status.IN_CONSULTATION
+            appointment.save(update_fields=["status"])
+
+
+class ConsultationDetailView(generics.RetrieveUpdateAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = ConsultationSerializer
+
+    http_method_names = [
+        "get",
+        "put",
+        "patch",
+        "head",
+        "options",
+    ]
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return Consultation.objects.filter(
+            appointment__doctor=doctor
+        ).select_related(
+            "appointment",
+            "appointment__patient",
+            "appointment__doctor",
+        )
+
+    def perform_update(self, serializer):
+        consultation = self.get_object()
+
+        if consultation.status == Consultation.Status.COMPLETED:
+            raise ValidationError(
+                "A completed consultation cannot be modified."
+            )
+
+        new_status = serializer.validated_data.get(
+            "status",
+            consultation.status,
+        )
+
+        if new_status == Consultation.Status.COMPLETED:
+            raise ValidationError(
+                "Use the complete consultation endpoint to complete a consultation."
+            )
 
         serializer.save()
 
 
-class ConsultationDetailView(generics.RetrieveUpdateAPIView):
-    serializer_class = ConsultationSerializer
-    queryset = Consultation.objects.select_related("appointment")
-    http_method_names = ["get", "put", "patch", "head", "options"]
+# 5. Clinical notes: list/create or retrieve, scoped through consultation
 
-
-# 5. Clinical notes: list/create or retrieve
 class ClinicalNoteListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = ClinicalNoteSerializer
 
     def get_queryset(self):
-        queryset = ClinicalNote.objects.select_related(
-            "consultation", "created_by"
-        )
-        consultation_id = self.request.query_params.get("consultation_id")
+        doctor = get_request_doctor(self.request)
+        queryset = ClinicalNote.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related("consultation", "created_by")
 
+        consultation_id = self.request.query_params.get("consultation_id")
         if consultation_id:
-            queryset = queryset.filter(
-                consultation_id=consultation_id
-            )
+            queryset = queryset.filter(consultation_id=consultation_id)
 
         return queryset
 
     def perform_create(self, serializer):
-        if not self.request.user.is_authenticated:
-            raise PermissionDenied(
-                "Login is required to create clinical notes."
-            )
-
         consultation_id = self.request.data.get("consultation")
+        doctor = get_request_doctor(self.request)
+
         consultation = get_object_or_404(
-            Consultation, pk=consultation_id
+            Consultation.objects.select_related("appointment"),
+            pk=consultation_id,
         )
+        ensure_consultation_belongs_to_doctor(consultation, doctor)
 
         serializer.save(
             consultation=consultation,
@@ -172,31 +272,39 @@ class ClinicalNoteListCreateView(generics.ListCreateAPIView):
 
 
 class ClinicalNoteDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = ClinicalNoteSerializer
-    queryset = ClinicalNote.objects.select_related(
-        "consultation", "created_by"
-    )
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return ClinicalNote.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related("consultation", "created_by")
 
 
-# 6. Prescriptions: list/create or retrieve
+# 6. Prescriptions: list/create or retrieve, scoped through consultation
+
 class PrescriptionListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = PrescriptionSerializer
 
     def get_queryset(self):
-        queryset = Prescription.objects.prefetch_related(
-            "items__medicine"
-        )
-        consultation_id = self.request.query_params.get("consultation_id")
+        doctor = get_request_doctor(self.request)
+        queryset = Prescription.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).prefetch_related("items__medicine")
 
+        consultation_id = self.request.query_params.get("consultation_id")
         if consultation_id:
-            queryset = queryset.filter(
-                consultation_id=consultation_id
-            )
+            queryset = queryset.filter(consultation_id=consultation_id)
 
         return queryset
 
     def perform_create(self, serializer):
         consultation = serializer.validated_data["consultation"]
+        doctor = get_request_doctor(self.request)
+
+        ensure_consultation_belongs_to_doctor(consultation, doctor)
 
         if consultation.status != Consultation.Status.IN_PROGRESS:
             raise ValidationError({
@@ -207,29 +315,42 @@ class PrescriptionListCreateView(generics.ListCreateAPIView):
 
 
 class PrescriptionDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = PrescriptionSerializer
-    queryset = Prescription.objects.prefetch_related("items__medicine")
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return Prescription.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).prefetch_related("items__medicine")
 
 
-# 7. Prescription items: list/create or retrieve
+# 7. Prescription items: list/create or retrieve, scoped through prescription
+
 class PrescriptionItemListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = PrescriptionItemSerializer
 
     def get_queryset(self):
-        queryset = PrescriptionItem.objects.select_related(
-            "prescription", "medicine"
-        )
-        prescription_id = self.request.query_params.get("prescription_id")
+        doctor = get_request_doctor(self.request)
+        queryset = PrescriptionItem.objects.filter(
+            prescription__consultation__appointment__doctor=doctor
+        ).select_related("prescription", "medicine")
 
+        prescription_id = self.request.query_params.get("prescription_id")
         if prescription_id:
-            queryset = queryset.filter(
-                prescription_id=prescription_id
-            )
+            queryset = queryset.filter(prescription_id=prescription_id)
 
         return queryset
 
     def perform_create(self, serializer):
         prescription = serializer.validated_data["prescription"]
+        doctor = get_request_doctor(self.request)
+
+        ensure_consultation_belongs_to_doctor(
+            prescription.consultation,
+            doctor,
+        )
 
         if prescription.status != Prescription.Status.ACTIVE:
             raise ValidationError({
@@ -240,28 +361,214 @@ class PrescriptionItemListCreateView(generics.ListCreateAPIView):
 
 
 class PrescriptionItemDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = PrescriptionItemSerializer
-    queryset = PrescriptionItem.objects.select_related(
-        "prescription", "medicine"
-    )
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return PrescriptionItem.objects.filter(
+            prescription__consultation__appointment__doctor=doctor
+        ).select_related("prescription", "medicine")
 
 
-# 8. Surgery advice: list/create or retrieve
+# 8. Surgery advice: list/create or retrieve, scoped through consultation
+
 class SurgeryAdviceListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = SurgeryAdviceSerializer
 
     def get_queryset(self):
-        queryset = SurgeryAdvice.objects.select_related("consultation")
-        consultation_id = self.request.query_params.get("consultation_id")
+        doctor = get_request_doctor(self.request)
+        queryset = SurgeryAdvice.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related("consultation")
 
+        consultation_id = self.request.query_params.get("consultation_id")
         if consultation_id:
-            queryset = queryset.filter(
-                consultation_id=consultation_id
-            )
+            queryset = queryset.filter(consultation_id=consultation_id)
 
         return queryset
 
+    def perform_create(self, serializer):
+        consultation = serializer.validated_data["consultation"]
+        doctor = get_request_doctor(self.request)
+        ensure_consultation_belongs_to_doctor(consultation, doctor)
+        serializer.save()
+
 
 class SurgeryAdviceDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
     serializer_class = SurgeryAdviceSerializer
-    queryset = SurgeryAdvice.objects.select_related("consultation")
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return SurgeryAdvice.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related("consultation")
+
+
+# 9. Lab Orders: list/create, scoped through consultation
+
+class DoctorLabOrderListCreateView(generics.ListCreateAPIView):
+    permission_classes = [IsDoctor]
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return DoctorLabOrderCreateSerializer
+        return DoctorLabOrderSerializer
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        queryset = LabOrder.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related(
+            "consultation",
+            "consultation__appointment",
+            "consultation__appointment__doctor",
+            "lab_test",
+        ).prefetch_related("result")
+
+        consultation_id = self.request.query_params.get("consultation_id")
+        if consultation_id:
+            queryset = queryset.filter(consultation_id=consultation_id)
+
+        # Any doctor_id query parameter is deliberately ignored.
+        return queryset.order_by("-ordered_at")
+
+    def perform_create(self, serializer):
+        consultation = serializer.validated_data["consultation"]
+        doctor = get_request_doctor(self.request)
+        ensure_consultation_belongs_to_doctor(consultation, doctor)
+        serializer.save()
+
+
+# 10. Individual Lab Order
+
+class DoctorLabOrderDetailView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorLabOrderSerializer
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        return LabOrder.objects.filter(
+            consultation__appointment__doctor=doctor
+        ).select_related(
+            "consultation",
+            "consultation__appointment",
+            "lab_test",
+        ).prefetch_related("result")
+
+
+# 11. View released Lab Results, scoped to assigned doctor
+
+class DoctorLabResultListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorLabResultSerializer
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+        queryset = LabResult.objects.filter(
+            result_status=LabResult.ResultStatus.RELEASED,
+            lab_order__consultation__appointment__doctor=doctor,
+        ).select_related(
+            "lab_order",
+            "lab_order__consultation",
+            "lab_order__consultation__appointment",
+        )
+
+        consultation_id = self.request.query_params.get("consultation_id")
+        if consultation_id:
+            queryset = queryset.filter(
+                lab_order__consultation_id=consultation_id
+            )
+
+        return queryset.order_by("-released_at")
+
+
+# 12. Doctor reviews a Lab Result
+
+class DoctorLabResultReviewView(APIView):
+    permission_classes = [IsDoctor]
+
+    def post(self, request, lab_order_id):
+        doctor = get_request_doctor(request)
+
+        result = get_object_or_404(
+            LabResult.objects.select_related(
+                "lab_order__consultation__appointment__doctor"
+            ).filter(
+                lab_order__consultation__appointment__doctor=doctor
+            ),
+            lab_order_id=lab_order_id,
+        )
+
+        if result.result_status != LabResult.ResultStatus.RELEASED:
+            return Response(
+                {"error": "Only released results can be reviewed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if result.doctor_review_status == "REVIEWED":
+            return Response(
+                {"error": "This result has already been reviewed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        result.doctor_review_status = "REVIEWED"
+        result.reviewed_by = doctor
+        result.reviewed_at = timezone.now()
+
+        result.save(update_fields=[
+            "doctor_review_status",
+            "reviewed_by",
+            "reviewed_at",
+        ])
+
+        return Response({
+            "message": "Lab result reviewed successfully.",
+            "doctor_review_status": result.doctor_review_status,
+            "reviewed_by": doctor.id,
+            "reviewed_at": result.reviewed_at,
+        }, status=status.HTTP_200_OK)
+
+
+# 13. Complete Consultation: only its assigned doctor can complete it
+
+class CompleteConsultationView(APIView):
+    permission_classes = [IsDoctor]
+
+    def post(self, request, consultation_id):
+        doctor = get_request_doctor(request)
+
+        with transaction.atomic():
+            consultation = get_object_or_404(
+                Consultation.objects.select_for_update().filter(
+                    appointment__doctor=doctor
+                ),
+                id=consultation_id,
+            )
+
+            if consultation.status == Consultation.Status.COMPLETED:
+                return Response(
+                    {"message": "Consultation is already completed."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            consultation.status = Consultation.Status.COMPLETED
+            consultation.completed_at = timezone.now()
+            consultation.save(
+                update_fields=["status", "completed_at"]
+            )
+
+            appointment = consultation.appointment
+            appointment.status = Appointment.Status.COMPLETED
+            appointment.save(update_fields=["status"])
+
+        return Response({
+            "message": "Consultation completed successfully.",
+            "consultation_id": consultation.id,
+            "consultation_status": consultation.status,
+            "completed_at": consultation.completed_at,
+            "appointment_id": appointment.id,
+            "appointment_status": appointment.status,
+        }, status=status.HTTP_200_OK)

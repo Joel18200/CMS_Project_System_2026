@@ -1,6 +1,7 @@
 from datetime import date
 
 from django.db import transaction
+from django.db.models import Count, Max, Q, Prefetch
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -9,9 +10,10 @@ from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from receptionist.models import Appointment
+from receptionist.models import Appointment,Patient
 from labtechnician.models import LabOrder, LabResult
-
+from pharmacist.models import Medicine
+from labtechnician.models import LabOrder, LabResult, LabTest
 from .auth import IsDoctor
 from .models import (
     DoctorProfile,
@@ -34,6 +36,10 @@ from .serializers import (
     DoctorLabOrderSerializer,
     DoctorLabOrderCreateSerializer,
     DoctorLabResultSerializer,
+    DoctorMedicineSerializer,
+    DoctorLabTestSerializer,
+    DoctorPatientListSerializer,
+    DoctorPatientHistorySerializer,
 )
 
 
@@ -70,7 +76,18 @@ class DoctorDailyAppointmentsView(generics.ListAPIView):
     serializer_class = DoctorDailyAppointmentSerializer
 
     def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+
+        queryset = Appointment.objects.filter(
+            doctor=doctor
+        ).select_related(
+            "patient",
+            "doctor",
+            "queue_token",
+        )
+
         selected_date = self.request.query_params.get("date")
+        selected_status = self.request.query_params.get("status")
 
         if selected_date:
             try:
@@ -79,21 +96,27 @@ class DoctorDailyAppointmentsView(generics.ListAPIView):
                 raise ValidationError({
                     "date": "Use YYYY-MM-DD format."
                 })
-        else:
-            selected_date = timezone.localdate()
 
-        doctor = get_request_doctor(self.request)
+            queryset = queryset.filter(
+                appointment_date=selected_date
+            )
 
-        # Ignore any doctor_id supplied by the client.
-        return Appointment.objects.filter(
-            doctor=doctor,
-            appointment_date=selected_date,
-            status=Appointment.Status.CHECKED_IN,
-        ).select_related(
-            "patient",
-            "doctor",
-            "queue_token",
-        ).order_by("appointment_time")
+        if selected_status:
+            selected_status = selected_status.upper()
+
+            if selected_status not in Appointment.Status.values:
+                raise ValidationError({
+                    "status": "Invalid appointment status."
+                })
+
+            queryset = queryset.filter(
+                status=selected_status
+            )
+
+        return queryset.order_by(
+            "-appointment_date",
+            "appointment_time",
+        )
 
 
 class DoctorAppointmentDetailView(generics.RetrieveAPIView):
@@ -572,3 +595,101 @@ class CompleteConsultationView(APIView):
             "appointment_id": appointment.id,
             "appointment_status": appointment.status,
         }, status=status.HTTP_200_OK)
+
+class DoctorMedicineListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorMedicineSerializer
+
+    def get_queryset(self):
+        return Medicine.objects.filter(
+            is_active=True
+        ).order_by("name")
+
+class DoctorLabTestListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorLabTestSerializer
+
+    def get_queryset(self):
+        return LabTest.objects.filter(
+            is_active=True
+        ).order_by("name")
+
+# 13. List patients previously consulted by the logged-in doctor
+
+class DoctorPatientListView(generics.ListAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorPatientListSerializer
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+
+        queryset = Patient.objects.filter(
+            appointments__doctor=doctor,
+            appointments__consultation__isnull=False,
+        ).annotate(
+            visit_count=Count(
+                "appointments__consultation",
+                filter=Q(
+                    appointments__doctor=doctor,
+                    appointments__consultation__isnull=False,
+                ),
+                distinct=True,
+            ),
+            last_visit=Max(
+                "appointments__appointment_date",
+                filter=Q(
+                    appointments__doctor=doctor,
+                    appointments__consultation__isnull=False,
+                ),
+            ),
+        ).distinct().order_by("first_name", "last_name")
+
+        search = self.request.query_params.get("search")
+
+        if search:
+            queryset = queryset.filter(
+                Q(first_name__icontains=search)
+                | Q(last_name__icontains=search)
+                | Q(patient_number__icontains=search)
+                | Q(phone_number__icontains=search)
+            )
+
+        return queryset
+
+
+# 14. Complete medical history of one patient
+
+class DoctorPatientHistoryView(generics.RetrieveAPIView):
+    permission_classes = [IsDoctor]
+    serializer_class = DoctorPatientHistorySerializer
+    lookup_url_kwarg = "patient_id"
+
+    def get_queryset(self):
+        doctor = get_request_doctor(self.request)
+
+        history_appointments = (
+            Appointment.objects.filter(
+                doctor=doctor,
+                consultation__isnull=False,
+            )
+            .select_related("consultation")
+            .prefetch_related(
+                "consultation__clinical_notes",
+                "consultation__prescriptions__items__medicine",
+                "consultation__lab_orders__lab_test",
+                "consultation__lab_orders__result",
+                "consultation__surgery_advices",
+            )
+            .order_by("-appointment_date", "-appointment_time")
+        )
+
+        return Patient.objects.filter(
+            appointments__doctor=doctor,
+            appointments__consultation__isnull=False,
+        ).distinct().prefetch_related(
+            Prefetch(
+                "appointments",
+                queryset=history_appointments,
+                to_attr="history_appointments",
+            )
+        )

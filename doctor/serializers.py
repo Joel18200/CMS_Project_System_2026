@@ -1,7 +1,7 @@
 
 from rest_framework import serializers
 from labtechnician.models import LabOrder, LabResult
-from receptionist.models import Appointment
+from receptionist.models import Appointment, Patient
 from .models import (
     DoctorProfile,
     DoctorSchedule,
@@ -11,8 +11,8 @@ from .models import (
     PrescriptionItem,
     SurgeryAdvice,
 )
-
-
+from pharmacist.models import Medicine
+from labtechnician.models import LabOrder, LabResult, LabTest
 # 1. Doctor's daily appointment list
 
 class DoctorDailyAppointmentSerializer(serializers.ModelSerializer):
@@ -346,3 +346,136 @@ class DoctorLabOrderCreateSerializer(serializers.ModelSerializer):
             })
 
         return attrs
+
+class DoctorMedicineSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Medicine
+        fields = [
+            "id",
+            "name",
+            "strength",
+            "dosage_form",
+            "unit_of_measure",
+        ]
+        read_only_fields = fields
+
+class DoctorLabTestSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LabTest
+        fields = [
+            "id",
+            "name",
+            "description",
+            "price",
+            "turnaround_time_hours",
+        ]
+        read_only_fields = fields
+
+
+# 12. Doctor's patient list
+
+class DoctorPatientListSerializer(serializers.ModelSerializer):
+    visit_count = serializers.IntegerField(read_only=True)
+    last_visit = serializers.DateField(read_only=True)
+
+    class Meta:
+        model = Patient
+        fields = [
+            "id",
+            "patient_number",
+            "first_name",
+            "last_name",
+            "date_of_birth",
+            "gender",
+            "phone_number",
+            "email",
+            "visit_count",
+            "last_visit",
+        ]
+        read_only_fields = fields
+
+
+# 13. Consultation details inside patient history
+
+class PatientHistoryConsultationSerializer(serializers.ModelSerializer):
+    clinical_notes = ClinicalNoteSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    prescriptions = PrescriptionSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    lab_orders = DoctorLabOrderSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    surgery_advices = SurgeryAdviceSerializer(
+        many=True,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Consultation
+        fields = [
+            "id",
+            "diagnosis",
+            "started_at",
+            "completed_at",
+            "status",
+            "clinical_notes",
+            "prescriptions",
+            "lab_orders",
+            "surgery_advices",
+        ]
+        read_only_fields = fields
+
+
+# 14. Appointment details inside patient history
+
+class PatientHistoryAppointmentSerializer(serializers.ModelSerializer):
+    consultation = PatientHistoryConsultationSerializer(
+        read_only=True,
+    )
+
+    class Meta:
+        model = Appointment
+        fields = [
+            "id",
+            "appointment_date",
+            "appointment_time",
+            "status",
+            "booking_type",
+            "consultation",
+        ]
+        read_only_fields = fields
+
+
+# 15. Complete patient history
+
+class DoctorPatientHistorySerializer(serializers.ModelSerializer):
+    appointments = PatientHistoryAppointmentSerializer(
+        source="history_appointments",
+        many=True,
+        read_only=True,
+    )
+
+    class Meta:
+        model = Patient
+        fields = [
+            "id",
+            "patient_number",
+            "first_name",
+            "last_name",
+            "date_of_birth",
+            "gender",
+            "phone_number",
+            "email",
+            "address",
+            "created_at",
+            "appointments",
+        ]
+        read_only_fields = fields

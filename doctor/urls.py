@@ -23,6 +23,10 @@ from .views import (
     DoctorLabResultListView,
     DoctorLabResultReviewView,
     CompleteConsultationView,
+    DoctorMedicineListView,
+    DoctorLabTestListView,
+    DoctorPatientListView,
+    DoctorPatientHistoryView,
 )
 
 urlpatterns = [
@@ -60,5 +64,13 @@ urlpatterns = [
     path("lab-results/", DoctorLabResultListView.as_view()),
     path("lab-results/<int:lab_order_id>/review/",DoctorLabResultReviewView.as_view()),
     path("consultations/<int:consultation_id>/complete/",CompleteConsultationView.as_view(),name="complete-consultation",
+),
+path("medicines/", DoctorMedicineListView.as_view()),
+path("lab-tests/", DoctorLabTestListView.as_view()),
+path("patients/", DoctorPatientListView.as_view()),
+
+path(
+    "patients/<int:patient_id>/history/",
+    DoctorPatientHistoryView.as_view(),
 ),
 ]

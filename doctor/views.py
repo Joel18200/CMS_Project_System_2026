@@ -1,3 +1,4 @@
+
 from datetime import date
 
 from django.db import transaction
@@ -10,10 +11,10 @@ from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from receptionist.models import Appointment,Patient
-from labtechnician.models import LabOrder, LabResult
-from pharmacist.models import Medicine
+from receptionist.models import Appointment, Patient
 from labtechnician.models import LabOrder, LabResult, LabTest
+from pharmacist.models import Medicine
+
 from .auth import IsDoctor
 from .models import (
     DoctorProfile,
@@ -41,6 +42,8 @@ from .serializers import (
     DoctorPatientListSerializer,
     DoctorPatientHistorySerializer,
 )
+
+from adminpanel.views import create_audit_log
 
 
 def get_request_doctor(request):
@@ -195,26 +198,17 @@ class ConsultationListCreateView(generics.ListCreateAPIView):
         ).order_by("-started_at")
 
     def perform_create(self, serializer):
-        appointment = serializer.validated_data["appointment"]
-        doctor = get_request_doctor(self.request)
+        consultation = serializer.save()
 
-        ensure_appointment_belongs_to_doctor(appointment, doctor)
-
-        if Consultation.objects.filter(appointment=appointment).exists():
-            raise ValidationError({
-                "appointment": "A consultation already exists for this appointment."
-            })
-
-        if appointment.status != Appointment.Status.CHECKED_IN:
-            raise ValidationError({
-                "appointment": "Only checked-in appointments can start a consultation."
-            })
-
-        with transaction.atomic():
-            serializer.save(status=Consultation.Status.IN_PROGRESS)
-
-            appointment.status = Appointment.Status.IN_CONSULTATION
-            appointment.save(update_fields=["status"])
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="CONSULTATION_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} created "
+                f"consultation ID {consultation.id}."
+            ),
+        )
 
 
 class ConsultationDetailView(generics.RetrieveUpdateAPIView):
@@ -257,7 +251,17 @@ class ConsultationDetailView(generics.RetrieveUpdateAPIView):
                 "Use the complete consultation endpoint to complete a consultation."
             )
 
-        serializer.save()
+        consultation = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="CONSULTATION_UPDATED",
+            description=(
+                f"Doctor {self.request.user.username} updated "
+                f"consultation ID {consultation.id}."
+            ),
+        )
 
 
 # 5. Clinical notes: list/create or retrieve, scoped through consultation
@@ -288,9 +292,20 @@ class ClinicalNoteListCreateView(generics.ListCreateAPIView):
         )
         ensure_consultation_belongs_to_doctor(consultation, doctor)
 
-        serializer.save(
+        note = serializer.save(
             consultation=consultation,
             created_by=self.request.user,
+        )
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="CLINICAL_NOTE_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} created "
+                f"clinical note ID {note.id} for consultation "
+                f"ID {consultation.id}."
+            ),
         )
 
 
@@ -334,7 +349,18 @@ class PrescriptionListCreateView(generics.ListCreateAPIView):
                 "consultation": "Consultation must be in progress."
             })
 
-        serializer.save()
+        prescription = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="PRESCRIPTION_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} created "
+                f"prescription ID {prescription.id} for consultation "
+                f"ID {consultation.id}."
+            ),
+        )
 
 
 class PrescriptionDetailView(generics.RetrieveAPIView):
@@ -380,7 +406,18 @@ class PrescriptionItemListCreateView(generics.ListCreateAPIView):
                 "prescription": "Prescription must be active."
             })
 
-        serializer.save()
+        item = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="PRESCRIPTION_ITEM_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} added "
+                f"prescription item ID {item.id} to prescription "
+                f"ID {prescription.id}."
+            ),
+        )
 
 
 class PrescriptionItemDetailView(generics.RetrieveAPIView):
@@ -416,7 +453,19 @@ class SurgeryAdviceListCreateView(generics.ListCreateAPIView):
         consultation = serializer.validated_data["consultation"]
         doctor = get_request_doctor(self.request)
         ensure_consultation_belongs_to_doctor(consultation, doctor)
-        serializer.save()
+
+        advice = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="SURGERY_ADVICE_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} created "
+                f"surgery advice ID {advice.id} for consultation "
+                f"ID {consultation.id}."
+            ),
+        )
 
 
 class SurgeryAdviceDetailView(generics.RetrieveAPIView):
@@ -462,7 +511,19 @@ class DoctorLabOrderListCreateView(generics.ListCreateAPIView):
         consultation = serializer.validated_data["consultation"]
         doctor = get_request_doctor(self.request)
         ensure_consultation_belongs_to_doctor(consultation, doctor)
-        serializer.save()
+
+        lab_order = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_ORDER_CREATED",
+            description=(
+                f"Doctor {self.request.user.username} created "
+                f"lab order ID {lab_order.id} for consultation "
+                f"ID {consultation.id}."
+            ),
+        )
 
 
 # 10. Individual Lab Order
@@ -547,6 +608,16 @@ class DoctorLabResultReviewView(APIView):
             "reviewed_at",
         ])
 
+        create_audit_log(
+            performed_by=request.user,
+            target_user=None,
+            action="LAB_RESULT_REVIEWED",
+            description=(
+                f"Doctor {request.user.username} reviewed lab result "
+                f"ID {result.id} for lab order ID {lab_order_id}."
+            ),
+        )
+
         return Response({
             "message": "Lab result reviewed successfully.",
             "doctor_review_status": result.doctor_review_status,
@@ -587,6 +658,17 @@ class CompleteConsultationView(APIView):
             appointment.status = Appointment.Status.COMPLETED
             appointment.save(update_fields=["status"])
 
+        create_audit_log(
+            performed_by=request.user,
+            target_user=None,
+            action="CONSULTATION_COMPLETED",
+            description=(
+                f"Doctor {request.user.username} completed "
+                f"consultation ID {consultation.id} and appointment "
+                f"ID {appointment.id}."
+            ),
+        )
+
         return Response({
             "message": "Consultation completed successfully.",
             "consultation_id": consultation.id,
@@ -595,6 +677,7 @@ class CompleteConsultationView(APIView):
             "appointment_id": appointment.id,
             "appointment_status": appointment.status,
         }, status=status.HTTP_200_OK)
+
 
 class DoctorMedicineListView(generics.ListAPIView):
     permission_classes = [IsDoctor]
@@ -605,6 +688,7 @@ class DoctorMedicineListView(generics.ListAPIView):
             is_active=True
         ).order_by("name")
 
+
 class DoctorLabTestListView(generics.ListAPIView):
     permission_classes = [IsDoctor]
     serializer_class = DoctorLabTestSerializer
@@ -614,7 +698,8 @@ class DoctorLabTestListView(generics.ListAPIView):
             is_active=True
         ).order_by("name")
 
-# 13. List patients previously consulted by the logged-in doctor
+
+# 14. List patients previously consulted by the logged-in doctor
 
 class DoctorPatientListView(generics.ListAPIView):
     permission_classes = [IsDoctor]
@@ -657,7 +742,7 @@ class DoctorPatientListView(generics.ListAPIView):
         return queryset
 
 
-# 14. Complete medical history of one patient
+# 15. Complete medical history of one patient
 
 class DoctorPatientHistoryView(generics.RetrieveAPIView):
     permission_classes = [IsDoctor]

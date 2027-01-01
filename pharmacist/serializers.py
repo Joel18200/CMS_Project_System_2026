@@ -1,4 +1,5 @@
 from doctor.models import Prescription, PrescriptionItem
+from django.utils import timezone
 from rest_framework import serializers
 from .models import (
     PharmacistProfile,
@@ -9,7 +10,8 @@ from .models import (
     StockMovement,
     MedicinePayment,
     MedicineBill, 
-    MedicineBillItem
+    MedicineBillItem,
+    
 )
 
 
@@ -96,9 +98,77 @@ class StockReceiptSerializer(serializers.Serializer):
 
 
 class MedicinePaymentSerializer(serializers.ModelSerializer):
+
+    received_by = serializers.CharField(
+        source="received_by.username",
+        read_only=True
+    )
+
+    payment_status = serializers.CharField(read_only=True)
+    paid_at = serializers.DateTimeField(read_only=True)
+
     class Meta:
         model = MedicinePayment
-        fields = "__all__"
+
+        fields = [
+            "id",
+            "prescription",
+            "amount",
+            "payment_method",
+            "payment_status",
+            "transaction_reference",
+            "received_by",
+            "paid_at",
+        ]
+
+        read_only_fields = [
+            "id",
+            "payment_status",
+            "received_by",
+            "paid_at",
+        ]
+
+    def validate_amount(self, value):
+
+        if value <= 0:
+            raise serializers.ValidationError(
+                "Payment amount must be greater than zero."
+            )
+
+        return value
+
+    def validate_prescription(self, prescription):
+
+        if prescription.status != Prescription.Status.ACTIVE:
+            raise serializers.ValidationError(
+                "Payment can only be recorded for an active prescription."
+            )
+
+        if prescription.consultation.status != "COMPLETED":
+            raise serializers.ValidationError(
+                "Payment can only be recorded after the consultation is completed."
+            )
+
+        if MedicinePayment.objects.filter(
+            prescription=prescription
+        ).exists():
+
+            raise serializers.ValidationError(
+                "A payment record already exists for this prescription."
+            )
+
+        return prescription
+
+    def create(self, validated_data):
+
+        request = self.context["request"]
+
+        return MedicinePayment.objects.create(
+            **validated_data,
+            received_by=request.user,
+            payment_status=MedicinePayment.PaymentStatus.SUCCESSFUL,
+            paid_at=timezone.now(),
+        )
 
 class PrescriptionItemSerializer(serializers.ModelSerializer):
     medicine = MedicineSerializer(read_only=True)

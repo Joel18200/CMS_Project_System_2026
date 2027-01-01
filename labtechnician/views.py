@@ -3,10 +3,6 @@ from rest_framework import viewsets
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from django.utils import timezone
-from .models import LabTechnicianProfile
-from receptionist.models import LabBill, LabBillItem, LabPayment
-from rest_framework_simplejwt.views import TokenObtainPairView
-from .auth import IsLabTechnician, LabTechnicianTokenObtainPairSerializer
 
 from .models import (
     LabTechnicianProfile,
@@ -15,12 +11,23 @@ from .models import (
     LabResult,
 )
 
+from receptionist.models import LabBill, LabBillItem, LabPayment
+
+from rest_framework_simplejwt.views import TokenObtainPairView
+
+from .auth import (
+    IsLabTechnician,
+    LabTechnicianTokenObtainPairSerializer,
+)
+
 from .serializers import (
     LabTechnicianProfileSerializer,
     LabTestSerializer,
     LabOrderSerializer,
     LabResultSerializer,
 )
+
+from adminpanel.views import create_audit_log
 
 
 class LabTechnicianLoginView(TokenObtainPairView):
@@ -32,11 +39,66 @@ class LabTechnicianProfileViewSet(viewsets.ModelViewSet):
     queryset = LabTechnicianProfile.objects.all()
     serializer_class = LabTechnicianProfileSerializer
 
+    def perform_update(self, serializer):
+        profile = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_TECHNICIAN_PROFILE_UPDATED",
+            description=(
+                f"{self.request.user.username} updated "
+                f"lab technician profile ID {profile.id}."
+            ),
+        )
+
 
 class LabTestViewSet(viewsets.ModelViewSet):
     permission_classes = [IsLabTechnician]
     queryset = LabTest.objects.all()
     serializer_class = LabTestSerializer
+
+    def perform_create(self, serializer):
+        lab_test = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_TEST_CREATED",
+            description=(
+                f"{self.request.user.username} created lab test "
+                f"'{lab_test.name}' (ID {lab_test.id})."
+            ),
+        )
+
+    def perform_update(self, serializer):
+        lab_test = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_TEST_UPDATED",
+            description=(
+                f"{self.request.user.username} updated lab test "
+                f"'{lab_test.name}' (ID {lab_test.id})."
+            ),
+        )
+
+    def perform_destroy(self, instance):
+        test_id = instance.id
+        test_name = instance.name
+        instance.delete()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_TEST_DELETED",
+            description=(
+                f"{self.request.user.username} deleted lab test "
+                f"'{test_name}' (ID {test_id})."
+            ),
+        )
+
 
 class LabOrderViewSet(viewsets.ModelViewSet):
     permission_classes = [IsLabTechnician]
@@ -62,11 +124,64 @@ class LabOrderViewSet(viewsets.ModelViewSet):
 
         return queryset
 
+    def perform_update(self, serializer):
+        order = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_ORDER_UPDATED",
+            description=(
+                f"{self.request.user.username} updated lab order "
+                f"ID {order.id}."
+            ),
+        )
+
 
 class LabResultViewSet(viewsets.ModelViewSet):
     permission_classes = [IsLabTechnician]
     queryset = LabResult.objects.all()
     serializer_class = LabResultSerializer
+
+    def perform_create(self, serializer):
+        result = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_RESULT_CREATED",
+            description=(
+                f"{self.request.user.username} created lab result "
+                f"ID {result.id}."
+            ),
+        )
+
+    def perform_update(self, serializer):
+        result = serializer.save()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_RESULT_UPDATED",
+            description=(
+                f"{self.request.user.username} updated lab result "
+                f"ID {result.id}."
+            ),
+        )
+
+    def perform_destroy(self, instance):
+        result_id = instance.id
+        instance.delete()
+
+        create_audit_log(
+            performed_by=self.request.user,
+            target_user=None,
+            action="LAB_RESULT_DELETED",
+            description=(
+                f"{self.request.user.username} deleted lab result "
+                f"ID {result_id}."
+            ),
+        )
 
 
 @api_view(["GET"])
@@ -97,6 +212,8 @@ def today_lab_orders(request):
         "total_orders": len(data),
         "orders": data,
     })
+
+
 @api_view(["POST"])
 @permission_classes([IsLabTechnician])
 def start_lab_order(request, order_id):
@@ -129,8 +246,17 @@ def start_lab_order(request, order_id):
     order.status = LabOrder.Status.IN_PROGRESS
     order.save(update_fields=["status"])
 
-    return Response({"message": "Lab order started successfully."})
+    create_audit_log(
+        performed_by=request.user,
+        target_user=None,
+        action="LAB_ORDER_STARTED",
+        description=(
+            f"{request.user.username} started lab order "
+            f"ID {order.id} for {order.lab_test.name}."
+        ),
+    )
 
+    return Response({"message": "Lab order started successfully."})
 
 
 @api_view(["POST"])
@@ -161,13 +287,26 @@ def record_lab_result(request, order_id):
     serializer = LabResultSerializer(data=request.data)
 
     if serializer.is_valid():
-        serializer.save(
+        result = serializer.save(
             lab_order=order,
             recorded_by=technician_user,
             result_status=LabResult.ResultStatus.DRAFT,
         )
 
-        return Response(serializer.data, status=201)
+        create_audit_log(
+            performed_by=request.user,
+            target_user=None,
+            action="LAB_RESULT_RECORDED",
+            description=(
+                f"{request.user.username} recorded lab result "
+                f"ID {result.id} for order ID {order.id}."
+            ),
+        )
+
+        return Response(
+            LabResultSerializer(result).data,
+            status=201
+        )
 
     return Response(serializer.errors, status=400)
 
@@ -197,6 +336,16 @@ def release_lab_result(request, order_id):
 
     result.lab_order.status = LabOrder.Status.COMPLETED
     result.lab_order.save(update_fields=["status"])
+
+    create_audit_log(
+        performed_by=request.user,
+        target_user=None,
+        action="LAB_RESULT_RELEASED",
+        description=(
+            f"{request.user.username} released lab result "
+            f"ID {result.id} for order ID {order_id}."
+        ),
+    )
 
     return Response({
         "message": "Lab result released successfully.",
